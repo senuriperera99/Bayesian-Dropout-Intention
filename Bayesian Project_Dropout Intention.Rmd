@@ -1,0 +1,860 @@
+---
+title: "My Bayesian Project"
+author: "Senuri Perera"
+date: "2026-12-09"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+## Variables Selected for the Bayesian Analysis
+
+The primary analysis models dropout intention using loneliness, academic discipline, psychological symptoms, and demographic and academic characteristics. Additional variables are reserved for exploratory analysis or sensitivity analyses.
+
+```{r load-and-clean}
+library(tidyverse)
+library(scales)
+library(car)
+library(knitr)
+
+df_raw <- read.csv("E255-PE-data.csv")
+
+# Ordered outcome levels
+dropout_levels <- c("never", "rarely", "sometimes", "very often", "always")
+
+# Data cleaning
+df_clean <- df_raw %>%
+  drop_na(dropout, selsa, gad, phq, age, sex, prof, acad_stage, uni) %>%
+  mutate(
+    # Ordered factor for descriptive plots & integer 1..5 for Stan
+    dropout     = factor(dropout, levels = dropout_levels, ordered = TRUE),
+    dropout_int = as.numeric(dropout),
+
+    # Standardize continuous predictors (mean = 0, SD = 1)
+    z_selsa = as.numeric(scale(selsa)),
+    z_gad   = as.numeric(scale(gad)),
+    z_phq   = as.numeric(scale(phq)),
+    z_age   = as.numeric(scale(age)),
+
+    # Categorical predictors with explicit reference levels
+    prof       = factor(prof, levels = c("nursing", "medicine")),
+    sex        = factor(sex, levels = c("female", "male")),
+    acad_stage = factor(acad_stage, levels = c("pre-clinics", "clinics")),
+    uni        = factor(uni, levels = c("A", "B", "C", "D"))
+  )
+
+cat("Raw sample size:           ", nrow(df_raw), "\n")
+cat("Excluded (missing values): ", nrow(df_raw) - nrow(df_clean), "\n")
+cat("Final analytic sample size:", nrow(df_clean), "\n")
+
+# Common plot theme
+my_theme <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom")
+
+# Helper function to convert linear predictor (eta) + cutpoints (c) to probabilities
+calc_probs <- function(eta, c_mat) {
+  p_le1 <- plogis(c_mat[, 1] - eta)
+  p_le2 <- plogis(c_mat[, 2] - eta)
+  p_le3 <- plogis(c_mat[, 3] - eta)
+  p_le4 <- plogis(c_mat[, 4] - eta)
+
+  cbind(
+    Never        = p_le1,
+    Rarely       = p_le2 - p_le1,
+    Sometimes    = p_le3 - p_le2,
+    `Very often` = p_le4 - p_le3,
+    Always       = 1 - p_le4
+  )
+}
+```
+
+# Descriptive Analysis
+
+## Distribution of Dropout Intention
+
+```{r plot-dropout-dist}
+dropout_dist <- df_clean %>%
+  count(dropout) %>%
+  mutate(
+    percent = 100 * n / sum(n),
+    label   = paste0(n, "\n(", round(percent, 1), "%)")
+  )
+
+p1 <- ggplot(dropout_dist, aes(x = dropout, y = n)) +
+  geom_col(fill = "#74C476", width = 0.7) +
+  geom_text(aes(label = label), vjust = -0.3, size = 3.6) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.18))) +
+  labs(
+    title = "Distribution of Dropout Intention",
+    x = "Dropout intention",
+    y = "Number of students"
+  ) +
+  my_theme
+
+print(p1)
+```
+
+## Dropout Intention vs. Continuous Explanatory Variables
+
+```{r plot-continuous, fig.height=6}
+continuous_data <- df_clean %>%
+  select(dropout, selsa, gad, phq, age) %>%
+  pivot_longer(cols = -dropout, names_to = "Variable", values_to = "Value") %>%
+  mutate(
+    Variable = dplyr::recode(
+      Variable,
+      selsa = "Loneliness (SELSA-S)",
+      gad   = "Anxiety (GAD-2)",
+      phq   = "Depression (PHQ-2)",
+      age   = "Age (years)"
+    )
+  )
+
+p2 <- ggplot(continuous_data, aes(x = dropout, y = Value, fill = dropout)) +
+  geom_boxplot(alpha = 0.75, width = 0.65, outlier.alpha = 0.25) +
+  facet_wrap(~Variable, scales = "free_y", ncol = 2) +
+  scale_fill_brewer(palette = "Greens") +
+  labs(
+    title = "Dropout Intention vs. Continuous Predictors",
+    x = "Dropout intention",
+    y = NULL
+  ) +
+  my_theme +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 30, hjust = 1)
+  )
+
+print(p2)
+```
+
+## Dropout Intention vs. Categorical Explanatory Variables
+
+```{r plot-categorical, fig.height=6}
+categorical_data <- df_clean %>%
+  select(dropout, sex, prof, acad_stage, uni) %>%
+  mutate(across(-dropout, as.character)) %>%
+  pivot_longer(cols = -dropout, names_to = "Variable", values_to = "Category") %>%
+  mutate(
+    Variable = dplyr::recode(
+      Variable,
+      sex        = "Sex",
+      prof       = "Profession",
+      acad_stage = "Academic Stage",
+      uni        = "University"
+    )
+  )
+
+p3 <- ggplot(categorical_data, aes(x = Category, fill = dropout)) +
+  geom_bar(position = "fill", width = 0.7) +
+  facet_wrap(~Variable, scales = "free_x", ncol = 2) +
+  scale_fill_brewer(palette = "YlGn") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title = "Dropout Intention by Student Characteristics",
+    x = NULL,
+    y = "Percentage of students",
+    fill = "Dropout"
+  ) +
+  my_theme +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+print(p3)
+```
+
+## Loneliness vs. Dropout Intention by Profession
+
+```{r plot-loneliness-prof}
+p4 <- ggplot(df_clean, aes(x = dropout, y = selsa, fill = dropout)) +
+  geom_boxplot(width = 0.65, alpha = 0.75, outlier.alpha = 0.3) +
+  facet_wrap(~prof, nrow = 1, labeller = label_both) +
+  scale_fill_brewer(palette = "Greens") +
+  labs(
+    title = "Loneliness and Dropout Intention by Profession",
+    x = "Dropout intention",
+    y = "Loneliness total score (SELSA-S)"
+  ) +
+  my_theme +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 30, hjust = 1)
+  )
+
+print(p4)
+
+#ggsave("plot_A.png", p1, width = 8, height = 5, dpi = 300)
+#ggsave("plot_B.png", p2, width = 10, height = 7, dpi = 300)
+#ggsave("plot_C.png", p3, width = 10, height = 7, dpi = 300)
+#ggsave("plot_D.png", p4, width = 10, height = 6, dpi = 300)
+```
+
+```{r}
+library(tidyverse)
+library(scales)
+
+# Ensure dropout is an ordered factor
+dropout_levels <- c("never", "rarely", "sometimes", "very often", "always")
+df_eda <- df_clean %>%
+  mutate(dropout = factor(dropout, levels = dropout_levels))
+
+# Shared theme with larger, legible fonts for 2x2 Overleaf subfigures
+eda_theme <- theme_minimal(base_size = 15) +
+  theme(
+    plot.title       = element_blank(),
+    axis.title       = element_text(size = 15, face = "bold"),
+    axis.text        = element_text(size = 13, color = "black"),
+    strip.text       = element_text(size = 14, face = "bold"),
+    legend.title     = element_text(size = 13, face = "bold"),
+    legend.text      = element_text(size = 12),
+    panel.grid.minor = element_blank()
+  )
+
+# Plot A - Distribution of Dropout Intention
+df_a <- df_eda %>%
+  count(dropout) %>%
+  mutate(
+    pct = n / sum(n),
+    label = paste0(n, "\n(", percent(pct, accuracy = 0.1), ")")
+  )
+
+plot_A <- ggplot(df_a, aes(x = dropout, y = n)) +
+  geom_col(fill = "#74c476", width = 0.72) +
+  geom_text(aes(label = label), vjust = -0.25, size = 4.5, lineheight = 0.95) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.18))) +
+  labs(x = "Dropout intention", y = "Number of students") +
+  eda_theme
+
+#ggsave("plot_A_new.png", plot_A, width = 7, height = 5, dpi = 300)
+
+#Plot B -  Dropout Intention vs. Continuous Predictors
+
+df_b <- df_eda %>%
+  select(dropout, age, gad, phq, selsa) %>%
+  pivot_longer(-dropout, names_to = "variable", values_to = "value") %>%
+  mutate(variable = dplyr::recode(variable,
+    age   = "Age (years)",
+    gad   = "Anxiety (GAD-2)",
+    phq   = "Depression (PHQ-2)",
+    selsa = "Loneliness (SELSA-S)"
+  ))
+
+plot_B <- ggplot(df_b, aes(x = dropout, y = value, fill = dropout)) +
+  geom_boxplot(outlier.size = 1, outlier.alpha = 0.5, show.legend = FALSE) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 2) +
+  scale_fill_brewer(palette = "Greens") +
+  labs(x = "Dropout intention", y = NULL) +
+  eda_theme +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 12))
+
+#ggsave("plot_B_new.png", plot_B, width = 7, height = 5.2, dpi = 300)
+
+# Plot C - Dropout Intention by Student Characteristics
+
+df_c <- df_eda %>%
+  select(dropout, acad_stage, prof, sex, uni) %>%
+  mutate(across(-dropout, as.character)) %>%
+  pivot_longer(-dropout, names_to = "characteristic", values_to = "group") %>%
+  mutate(characteristic = dplyr::recode(characteristic,
+    acad_stage = "Academic Stage",
+    prof       = "Profession",
+    sex        = "Sex",
+    uni        = "University"
+  ))
+
+plot_C <- ggplot(df_c, aes(x = group, fill = dropout)) +
+  geom_bar(position = "fill", width = 0.72) +
+  facet_wrap(~ characteristic, scales = "free_x", ncol = 2) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_brewer(palette = "YlGn", name = "Dropout") +
+  labs(x = NULL, y = "Percentage of students") +
+  eda_theme +
+  theme(
+    axis.text.x     = element_text(angle = 30, hjust = 1, size = 12),
+    legend.position = "bottom",
+    legend.key.size = unit(0.45, "cm")
+  )
+
+#ggsave("plot_C_new.png", plot_C, width = 7, height = 5.4, dpi = 300)
+
+#Plot D - Loneliness and Dropout Intention by Discipline
+
+df_d <- df_eda %>%
+  mutate(prof_label = dplyr::recode(as.character(prof),
+    nursing  = "Nursing",
+    medicine = "Medicine"
+  ))
+
+plot_D <- ggplot(df_d, aes(x = dropout, y = selsa, fill = dropout)) +
+  geom_boxplot(outlier.size = 1, outlier.alpha = 0.5, show.legend = FALSE) +
+  facet_wrap(~ prof_label) +
+  scale_fill_brewer(palette = "Greens") +
+  labs(x = "Dropout intention", y = "Loneliness score (SELSA-S)") +
+  eda_theme +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 12))
+
+#ggsave("plot_D_new.png", plot_D, width = 7, height = 5, dpi = 300)
+```
+
+
+
+# Multicollinearity Check 
+
+```{r vif}
+# Initial Multicollinearity Check (VIF)
+vif_model <- lm(
+  dropout_int ~ z_selsa + z_gad + z_phq + prof + sex + z_age + acad_stage + uni,
+  data = df_clean
+)
+kable(as.data.frame(vif(vif_model)), digits = 3, caption = "Variance Inflation Factors (GVIF)")
+```
+
+
+# Stan Compilation
+
+```{r stan-compilation}
+library(rstan)
+library(loo)
+library(bayesplot)
+
+# Optimize Stan for parallel execution
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+
+# Compile the unified Stan model ONCE
+stan_mod <- stan_model(file = "dropout_model.stan")
+```
+
+# 4. Prior Predictive Check
+
+```{r prior-predictive-check}
+# Build Design Matrix (X) for Main-Effects Model (RQ1)
+
+X_rq1 <- model.matrix(~ z_selsa + z_gad + z_phq + prof + sex + z_age + acad_stage + uni, data = df_clean)[, -1]  
+# Remove global intercept (handled by cutpoints c)
+
+pred_names_rq1 <- colnames(X_rq1)
+
+
+# Sample ONLY from the priors (prior_only = 1) using beta ~ Normal(0, 1) and c ~ Student-t(3, 0, 2.5)
+stan_data_prior <- list(
+  N = nrow(df_clean),
+  K = ncol(X_rq1),
+  Y = df_clean$dropout_int,
+  X = X_rq1,
+  prior_sd_beta = 1.0,
+  prior_only    = 1
+)
+
+# 2000 parameter sets
+fit_prior <- sampling(
+  stan_mod,
+  data   = stan_data_prior,
+  chains = 4,
+  iter   = 1000,
+  warmup = 500,
+  seed   = 12345
+)
+
+# Extracts those simulations as a 2000 X 1686 matrix
+y_prior_rep <- rstan::extract(fit_prior)$y_rep
+
+# Check distribution of simulated category proportions from the priors alone
+prior_props <- apply(y_prior_rep, 1, function(row) {
+  tabulate(row, nbins = 5) / length(row)}) # calculate the proportion of students in each of the 5 categories
+
+
+prior_summary <- tibble(
+  Category  = factor(dropout_levels, levels = dropout_levels),
+  Mean_Prop = rowMeans(prior_props),
+  Lower_95  = apply(prior_props, 1, quantile, 0.025),
+  Upper_95  = apply(prior_props, 1, quantile, 0.975))
+
+kable(prior_summary, digits = 3, caption = "Prior Predictive Category Proportions (95% Prior Interval)")
+
+p_prior <- ppc_bars(y = df_clean$dropout_int, yrep = y_prior_rep[1:100, ]) +
+  labs(
+    title = "Prior Predictive Check: beta ~ Normal(0, 1), c ~ Student-t(3, 0, 2.5)",
+    subtitle = "Simulated datasets cover all 5 categories without extreme boundary pile-up",
+    x = "Dropout Intention (1 = Never ... 5 = Always)",
+    y = "Count"
+  ) +
+  my_theme
+
+print(p_prior)
+#ggsave("plot_prior_check.png", p_prior, width = 8, height = 5, dpi = 300)
+```
+
+```{r fit-baseline-model}
+# Model 0 (Baseline): Demographics and academic covariates only
+
+X_base <- model.matrix(~ prof + sex + z_age + acad_stage + uni,data = df_clean)[, -1]
+
+stan_data_base <- list(
+  N             = nrow(df_clean),
+  K             = ncol(X_base),
+  Y             = df_clean$dropout_int,
+  X             = X_base,
+  prior_sd_beta = 1.0,
+  prior_only    = 0
+)
+
+fit_base <- sampling(
+  stan_mod,
+  data   = stan_data_base,
+  chains = 4, iter = 2000, warmup = 1000, seed = 12345
+)
+
+log_lik_base <- extract_log_lik(fit_base, merge_chains = FALSE)
+loo_base     <- loo(log_lik_base, r_eff = relative_eff(exp(log_lik_base)))
+```
+
+
+# Research Question 1: Main-Effects Bayesian Model
+
+```{r fit-rq1}
+
+# X_rq1 <- model.matrix(~ z_selsa + z_gad + z_phq + prof + sex + z_age + acad_stage + uni, data = df_clean)[, -1]  
+
+stan_data_rq1 <- list(
+  N             = nrow(df_clean),
+  K             = ncol(X_rq1),
+  Y             = df_clean$dropout_int,
+  X             = X_rq1,
+  prior_sd_beta = 1.0,
+  prior_only    = 0
+)
+
+fit_rq1 <- sampling(
+  stan_mod,
+  data   = stan_data_rq1,
+  chains = 4,
+  iter   = 2000,
+  warmup = 1000,
+  seed   = 12345
+)
+
+# Convergence diagnostics (Rhat < 1.01, n_eff > 400)
+print(fit_rq1, pars = c("beta", "c"), probs = c(0.025, 0.5, 0.975))
+
+# Trace plots
+mcmc_trace(as.array(fit_rq1), pars = c("beta[1]", "beta[2]", "beta[3]", "c[1]", "c[2]"))
+
+# Clean posterior summary table
+post_rq1 <- rstan::extract(fit_rq1)
+
+summary_rq1 <- tibble(
+  Predictor    = pred_names_rq1,
+  Mean_LogOdds = apply(post_rq1$beta, 2, mean),
+  SD           = apply(post_rq1$beta, 2, sd),
+  CI_2.5       = apply(post_rq1$beta, 2, quantile, 0.025), CI_97.5      = apply(post_rq1$beta, 2, quantile, 0.975),
+  Odds_Ratio   = exp(Mean_LogOdds),
+  OR_2.5       = exp(CI_2.5),
+  OR_97.5      = exp(CI_97.5),
+  Prob_GT_0    = apply(post_rq1$beta, 2, function(x) mean(x > 0))
+)
+
+kable(summary_rq1, digits = 3, caption = "RQ1 Posterior Parameter Estimates (Main-Effects Model)")
+
+# Direct RQ1 inference
+selsa_idx  <- which(pred_names_rq1 == "z_selsa")
+beta_selsa <- post_rq1$beta[, selsa_idx]
+
+cat("\n--- Research Question 1: Loneliness (z_selsa) ---\n")
+cat("Posterior Mean (log-odds):", round(mean(beta_selsa), 3), "\n")
+cat("95% Credible Interval:    [",
+    round(quantile(beta_selsa, 0.025), 3), ",",
+    round(quantile(beta_selsa, 0.975), 3), "]\n")
+cat("Posterior Odds Ratio:     ", round(mean(exp(beta_selsa)), 3), "\n")
+cat("P(beta_selsa > 0):        ", round(mean(beta_selsa > 0), 4), "\n")
+```
+```{r}
+library(bayesplot)
+library(ggplot2)
+
+# Extract posterior array for key predictors and cutpoints from Model 1 (fit_rq1)
+# Adjust beta indices if your X_rq1 column order differs
+post_array <- as.array(fit_rq1, pars = c("beta[1]", "beta[2]", "beta[3]", "c[1]", "c[2]", "c[3]"))
+
+# Rename for clean facet labels
+dimnames(post_array)$parameters <- c(
+  "Loneliness (z_selsa)",
+  "Anxiety (z_gad)",
+  "Depression (z_phq)",
+  "Cutpoint c1",
+  "Cutpoint c2",
+  "Cutpoint c3"
+)
+
+p_trace <- mcmc_trace(post_array, facet_args = list(ncol = 3)) +
+  theme_minimal(base_size = 13) +
+  theme(
+    axis.title       = element_text(size = 12, face = "bold"),
+    axis.text        = element_text(size = 10, color = "black"),
+    strip.text       = element_text(size = 12, face = "bold"),
+    legend.position  = "bottom",
+    legend.title     = element_text(size = 11, face = "bold"),
+    legend.text      = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(x = "Post-warmup Iteration", y = "Parameter Value")
+
+#ggsave("plot_trace_rq1.png", p_trace, width = 10, height = 4.2, dpi = 300)
+```
+
+
+
+## Posterior Predictive Check, LOO-CV, and Predicted Probabilities (RQ1)
+
+```{r rq1-ppc-loo-pred}
+# Posterior Predictive Check
+p_ppc <- ppc_bars(y = df_clean$dropout_int, yrep = post_rq1$y_rep[1:100, ]) +
+  labs(
+    title = "Posterior Predictive Check (RQ1 Model)",
+    x = "Dropout Intention (1 = Never ... 5 = Always)",
+    y = "Count"
+  ) +
+  my_theme
+
+print(p_ppc)
+#ggsave("plot_ppc_rq1.png", p_ppc, width = 8, height = 5, dpi = 300)
+
+# LOO-CV
+log_lik_rq1 <- extract_log_lik(fit_rq1, merge_chains = FALSE)
+r_eff_rq1   <- relative_eff(exp(log_lik_rq1))
+loo_rq1     <- loo(log_lik_rq1, r_eff = r_eff_rq1)
+print(loo_rq1)
+
+# Predicted probabilities across z_selsa (-2 SD to +2 SD) for reference student
+z_grid      <- seq(-2, 2, length.out = 50)
+c_draws_rq1 <- post_rq1$c
+
+pred_rq1_df <- lapply(z_grid, function(z) {
+  probs <- calc_probs(z * beta_selsa, c_draws_rq1)
+  tibble(
+    z_selsa  = z,
+    Category = colnames(probs),
+    Mean     = colMeans(probs),
+    Lower    = apply(probs, 2, quantile, 0.025),
+    Upper    = apply(probs, 2, quantile, 0.975)
+  )
+}) %>%
+  bind_rows() %>%
+  mutate(Category = factor(
+    Category,
+    levels = c("Never", "Rarely", "Sometimes", "Very often", "Always")
+  ))
+
+pred_theme <- theme_minimal(base_size = 15) +
+  theme(
+    plot.title       = element_blank(),
+    plot.subtitle    = element_blank(),
+    axis.title       = element_text(size = 15, face = "bold"),
+    axis.text        = element_text(size = 13, color = "black"),
+    legend.position  = "bottom",
+    legend.title     = element_text(size = 13, face = "bold"),
+    legend.text      = element_text(size = 12),
+    legend.key.size  = unit(0.5, "cm"),
+    panel.grid.minor = element_blank()
+  )
+
+p_pred_rq1 <- ggplot(pred_rq1_df, aes(x = z_selsa, y = Mean, color = Category, fill = Category)) +
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  labs(
+    x = "Standardized Loneliness Score (SELSA-S, z-score)",
+    y = "Predicted Probability"
+  ) +
+  pred_theme +
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2))
+
+print(p_pred_rq1)
+#ggsave("plot_pred_rq1.png", p_pred_rq1, width = 6.8, height = 4.8, dpi = 300)
+```
+
+# Research Question 2: Loneliness $\times$ Discipline Interaction Model
+
+```{r fit-rq2}
+X_rq2 <- model.matrix(~ z_selsa * prof + z_gad + z_phq + sex + z_age + acad_stage + uni, data = df_clean)[, -1]
+
+pred_names_rq2 <- colnames(X_rq2)
+
+stan_data_rq2 <- list(
+  N             = nrow(df_clean),
+  K             = ncol(X_rq2),
+  Y             = df_clean$dropout_int,
+  X             = X_rq2,
+  prior_sd_beta = 1.0,
+  prior_only    = 0
+)
+
+fit_rq2 <- sampling(
+  stan_mod,
+  data   = stan_data_rq2,
+  chains = 4,
+  iter   = 2000,
+  warmup = 1000,
+  seed   = 12345
+)
+
+print(fit_rq2, pars = c("beta", "c"), probs = c(0.025, 0.5, 0.975))
+
+# LOO-CV & Model Comparison (RQ1 vs RQ2)
+log_lik_rq2 <- extract_log_lik(fit_rq2, merge_chains = FALSE)
+r_eff_rq2   <- relative_eff(exp(log_lik_rq2))
+loo_rq2     <- loo(log_lik_rq2, r_eff = r_eff_rq2)
+print(loo_rq2)
+
+comp_loo <- loo_compare(list(
+  Baseline        = loo_base,
+  RQ1_MainEffects = loo_rq1,
+  RQ2_Interaction = loo_rq2
+))
+print(comp_loo)
+
+# Direct RQ2 inference
+post_rq2 <- rstan::extract(fit_rq2)
+
+idx_selsa <- which(pred_names_rq2 == "z_selsa")
+idx_prof  <- which(pred_names_rq2 == "profmedicine")
+idx_int   <- which(pred_names_rq2 == "z_selsa:profmedicine")
+
+beta_nursing  <- post_rq2$beta[, idx_selsa]
+beta_int      <- post_rq2$beta[, idx_int]
+beta_medicine <- beta_nursing + beta_int
+beta_prof     <- post_rq2$beta[, idx_prof]
+
+cat("\n--- Research Question 2: Loneliness x Discipline ---\n")
+cat("Nursing slope (mean & 95% CI): ",
+    round(mean(beta_nursing), 3), "[",
+    round(quantile(beta_nursing, 0.025), 3), ",",
+    round(quantile(beta_nursing, 0.975), 3), "]\n")
+cat("Medicine slope (mean & 95% CI):",
+    round(mean(beta_medicine), 3), "[",
+    round(quantile(beta_medicine, 0.025), 3), ",",
+    round(quantile(beta_medicine, 0.975), 3), "]\n")
+cat("Interaction (Med - Nurs):      ",
+    round(mean(beta_int), 3), "[",
+    round(quantile(beta_int, 0.025), 3), ",",
+    round(quantile(beta_int, 0.975), 3), "]\n")
+cat("P(Loneliness effect stronger in Medicine than Nursing):",
+    round(mean(beta_int > 0), 4), "\n")
+cat("P(Loneliness effect stronger in Nursing than Medicine):",
+    round(mean(beta_int < 0), 4), "\n")
+
+# Predicted probabilities by discipline
+c_draws_rq2 <- post_rq2$c
+
+pred_rq2_df <- lapply(z_grid, function(z) {
+  probs_nurs <- calc_probs(z * beta_nursing, c_draws_rq2)
+  probs_med  <- calc_probs(beta_prof + z * beta_medicine, c_draws_rq2)
+
+  bind_rows(
+    tibble(
+      Discipline = "Nursing", z_selsa = z, Category = colnames(probs_nurs),
+      Mean = colMeans(probs_nurs),
+      Lower = apply(probs_nurs, 2, quantile, 0.025),
+      Upper = apply(probs_nurs, 2, quantile, 0.975)
+    ),
+    tibble(
+      Discipline = "Medicine", z_selsa = z, Category = colnames(probs_med),
+      Mean = colMeans(probs_med),
+      Lower = apply(probs_med, 2, quantile, 0.025),
+      Upper = apply(probs_med, 2, quantile, 0.975)
+    )
+  )
+}) %>%
+  bind_rows() %>%
+  mutate(Category = factor(
+    Category,
+    levels = c("Never", "Rarely", "Sometimes", "Very often", "Always")
+  ))
+
+pred_theme <- theme_minimal(base_size = 15) +
+  theme(
+    plot.title       = element_blank(),
+    plot.subtitle    = element_blank(),
+    axis.title       = element_text(size = 15, face = "bold"),
+    axis.text        = element_text(size = 13, color = "black"),
+    strip.text       = element_text(size = 14, face = "bold"),
+    legend.position  = "bottom",
+    legend.title     = element_text(size = 13, face = "bold"),
+    legend.text      = element_text(size = 12),
+    legend.key.size  = unit(0.5, "cm"),
+    panel.grid.minor = element_blank()
+  )
+
+
+# Predicted Dropout Probability by Loneliness (RQ1)
+
+p_pred_rq1 <- ggplot(pred_rq1_df, aes(x = z_selsa, y = Mean, color = Category, fill = Category)) +
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  labs(
+    x = "Standardized Loneliness Score (SELSA-S, z-score)",
+    y = "Predicted Probability"
+  ) +
+  pred_theme +
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2))
+
+print(p_pred_rq1)
+#ggsave("plot_pred_rq1.png", p_pred_rq1, width = 6.8, height = 4.8, dpi = 300)
+
+
+# Predicted Dropout Probability by Loneliness and Discipline (RQ2)
+
+p_pred_rq2 <- ggplot(pred_rq2_df, aes(x = z_selsa, y = Mean, color = Category, fill = Category)) +
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ Discipline) +
+  labs(
+    x = "Standardized Loneliness Score (SELSA-S, z-score)",
+    y = "Predicted Probability"
+  ) +
+  pred_theme +
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2))
+
+print(p_pred_rq2)
+#ggsave("plot_pred_rq2.png", p_pred_rq2, width = 6.8, height = 4.8, dpi = 300)
+```
+
+# Prior Sensitivity Analysis
+
+```{r prior-sensitivity}
+# Compare the main prior Normal(0, 1) against a tighter Normal(0, 0.5)
+# and a wider Normal(0, 2.5) prior for the regression coefficients (beta)
+
+fit_tight <- sampling(
+  stan_mod,
+  data   = modifyList(stan_data_rq1, list(prior_sd_beta = 0.5)),
+  chains = 4, iter = 2000, warmup = 1000, seed = 12345
+)
+
+fit_wide <- sampling(
+  stan_mod,
+  data   = modifyList(stan_data_rq1, list(prior_sd_beta = 2.5)),
+  chains = 4, iter = 2000, warmup = 1000, seed = 12345
+)
+
+# Helper to summarize the primary predictor (z_selsa) under each prior
+summarize_selsa <- function(fit_obj, prior_label) {
+  b <- rstan::extract(fit_obj)$beta[, selsa_idx]
+  tibble(
+    Prior        = prior_label,
+    Mean_LogOdds = mean(b),
+    SD           = sd(b),
+    CI_2.5       = quantile(b, 0.025),
+    CI_97.5      = quantile(b, 0.975),
+    Odds_Ratio   = exp(mean(b)),
+    Prob_GT_0    = mean(b > 0)
+  )
+}
+
+sensitivity_table <- bind_rows(
+  summarize_selsa(fit_tight, "Tighter: Normal(0, 0.5)"),
+  summarize_selsa(fit_rq1,   "Primary: Normal(0, 1)"),
+  summarize_selsa(fit_wide,  "Wider:   Normal(0, 2.5)")
+)
+
+kable(
+  sensitivity_table,
+  digits = 4,
+  caption = "Prior Sensitivity Analysis for Loneliness (z_selsa) in RQ1 Model"
+)
+
+# Optional visual comparison of posterior densities across priors
+sens_draws <- bind_rows(
+  tibble(Prior = "Tighter: Normal(0, 0.5)", beta = rstan::extract(fit_tight)$beta[, selsa_idx]),
+  tibble(Prior = "Primary: Normal(0, 1)", beta = rstan::extract(fit_rq1)$beta[, selsa_idx]),
+  tibble(Prior = "Wider: Normal(0, 2.5)",   beta = rstan::extract(fit_wide)$beta[, selsa_idx])
+)
+
+sens_theme <- theme_minimal(base_size = 15) +
+  theme(
+    plot.title       = element_blank(),
+    plot.subtitle    = element_blank(),
+    axis.title       = element_text(size = 15, face = "bold"),
+    axis.text        = element_text(size = 13, color = "black"),
+    legend.position  = "bottom",
+    legend.title     = element_text(size = 13, face = "bold"),
+    legend.text      = element_text(size = 12),
+    legend.key.size  = unit(0.5, "cm"),
+    panel.grid.minor = element_blank()
+  )
+
+p_sens <- ggplot(sens_draws, aes(x = beta, color = Prior, fill = Prior)) +
+  geom_density(alpha = 0.15, linewidth = 1) +
+  labs(
+    x = expression(beta[z_selsa] ~ "(log-odds scale)"),
+    y = "Posterior Density"
+  ) +
+  sens_theme +
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2))
+
+print(p_sens)
+#ggsave("plot_prior_sensitivity.png", p_sens, width = 6.5, height = 4.5, dpi = 300)
+```
+
+# Model Diagnostics
+
+```{r}
+library(MASS)
+library(brant)
+library(dplyr)
+library(tibble)
+
+# Proportional Odds Check: Separate Binary Logits Across Thresholds
+
+thresholds <- 1:3
+
+po_check <- lapply(thresholds, function(k) {
+  df_tmp <- df_clean %>% mutate(y_bin = as.integer(dropout_int > k))
+  fit_bin <- glm(
+    y_bin ~ z_selsa + z_gad + z_phq + prof + sex + z_age + acad_stage + uni,
+    data = df_tmp, family = binomial()
+  )
+  s <- summary(fit_bin)$coefficients["z_selsa", ]
+  tibble(
+    Threshold = paste0("Y > ", k),
+    Beta_selsa = s["Estimate"],
+    SE         = s["Std. Error"],
+    CI_Low     = s["Estimate"] - 1.96 * s["Std. Error"],
+    CI_High    = s["Estimate"] + 1.96 * s["Std. Error"]
+  )
+}) %>% bind_rows()
+
+print(po_check)
+
+
+# Linearity Check for Loneliness (Quadratic Term via Stan + LOO-CV)
+
+X_quad <- model.matrix(
+  ~ z_selsa + I(z_selsa^2) + z_gad + z_phq + prof + sex + z_age + acad_stage + uni,
+  data = df_clean
+)[, -1]
+
+fit_quad <- sampling(
+  stan_mod,
+  data   = list(N = nrow(df_clean), K = ncol(X_quad), Y = df_clean$dropout_int,
+                X = X_quad, prior_sd_beta = 1.0, prior_only = 0),
+  chains = 4, iter = 2000, warmup = 1000, seed = 12345
+)
+
+# Check if quadratic coefficient spans 0 and compare via LOO-CV
+print(fit_quad, pars = "beta[2]", probs = c(0.025, 0.5, 0.975))
+loo_quad <- loo(extract_log_lik(fit_quad, merge_chains = FALSE))
+print(loo_compare(list(Linear = loo_rq1, Quadratic = loo_quad)))
+```
+
+
+
